@@ -29,7 +29,7 @@ if [ -z "$BINARY" ]; then
     echo "==> Building noswoosh $VERSION"
     BUILD_TMP=$(mktemp -d)
     swiftc noswoosh.swift -O -o "$BUILD_TMP/noswoosh" \
-        -F /System/Library/PrivateFrameworks -framework SkyLight
+        -F /System/Library/PrivateFrameworks -framework SkyLight -framework QuartzCore
     BINARY="$BUILD_TMP/noswoosh"
 fi
 

@@ -17,7 +17,7 @@ fi
 
 echo "==> Building noswoosh"
 swiftc noswoosh.swift -O -o noswoosh \
-    -F /System/Library/PrivateFrameworks -framework SkyLight
+    -F /System/Library/PrivateFrameworks -framework SkyLight -framework QuartzCore
 
 # Opt-in: a stable Developer ID signature keeps the Accessibility grant across
 # rebuilds (macOS ties it to the signing identity, not the binary hash).

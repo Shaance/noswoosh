@@ -1,4 +1,39 @@
-# noswoosh
+# noswoosh (animated fork)
+
+Fork of [mmathys/noswoosh](https://github.com/mmathys/noswoosh) that adds a configurable,
+120 Hz vsync-locked spring animation (`CADisplayLink`) and a settle-gated coalescing queue
+for rapid `Ctrl+←/→` repeats on macOS 27 — snappy like instant switching, with a short
+Apple-style slide and zero lockout.
+
+### Fork configuration (`~/.config/noswoosh/config.json`)
+
+```sh
+noswoosh config --init   # writes default ~/.config/noswoosh/config.json
+noswoosh config          # prints active resolved settings
+```
+
+```json
+{
+  "duration_ms": 180,
+  "curve": "spring",
+  "hotkey_modifiers": ["ctrl"],
+  "trackpad_mode": "instant",
+  "settle_ms": 16
+}
+```
+
+- `duration_ms`: `0`–`1000` ms (`0` = upstream instant mode, default `180`).
+- `curve`: `spring` (default), `snappy`, `apple`, or `expo`.
+- `hotkey_modifiers`: list of `ctrl`, `cmd`, `opt`, `shift` (default `["ctrl"]`).
+- `trackpad_mode`: `instant` (default, upstream instant 3-finger swipe) or `native` (leave macOS 1:1 trackpad swipes untouched).
+- `settle_ms`: post-commit teardown grace before dispatching a queued step (default `16`).
+- Environment overrides (`NOSWOOSH_ANIM_MS`, `NOSWOOSH_CURVE`, `NOSWOOSH_TRACKPAD_MODE`, `NOSWOOSH_SETTLE_MS`, `NOSWOOSH_CONFIG`) take precedence over the JSON file.
+
+Build and install from source with `./scripts/install.sh` (or sync upstream with `git fetch upstream && git rebase upstream/main`).
+
+---
+
+## Upstream noswoosh
 
 Instant, animation-free switching between macOS Spaces (**3-finger swipe** or
 **Ctrl+←/→**). Works on **macOS 26.6+ and 27**, no SIP disabling, no global Reduce

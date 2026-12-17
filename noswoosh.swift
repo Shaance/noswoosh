@@ -1,6 +1,7 @@
 import Cocoa
 import Carbon.HIToolbox
 import ApplicationServices
+import QuartzCore
 
 // noswoosh — instant macOS space switching (verified on macOS 26 and 27, Apple Silicon).
 //
@@ -45,7 +46,7 @@ import ApplicationServices
 // Build: swiftc noswoosh.swift -O -o noswoosh \
 //          -F /System/Library/PrivateFrameworks -framework SkyLight
 
-let noswooshVersion = "1.7.8"
+let noswooshVersion = "1.7.8-anim.1"
 
 // MARK: - Setup / teardown (system configuration, all user-level)
 
@@ -352,7 +353,7 @@ func augment(_ ev: CGEvent) -> CGEvent? {
     return CGEvent(withDataAllocator: nil, data: Data(bytes) as CFData)
 }
 
-func makeAugmentedDockEvent(_ phase: GesturePhase, right: Bool) -> CGEvent? {
+func makeAugmentedDockEvent(_ phase: GesturePhase, right: Bool, progressOverride: Double? = nil) -> CGEvent? {
     guard let ev = CGEvent(source: nil) else { return nil }
     ev.setIntegerValueField(fieldCGSEventType, value: kCGSEventDockControl)
     ev.setIntegerValueField(fieldGestureHIDType, value: kIOHIDEventTypeDockSwipe)
@@ -409,7 +410,7 @@ func makeAugmentedDockEvent(_ phase: GesturePhase, right: Bool) -> CGEvent? {
     // serialize it as 0 in the IOHID payload. The pre-27 path keeps 1e-4
     // throughout; this race was not seen there on 26.6.
     // On the 27 path direction is inverted: rightward = negative progress.
-    let progress = phase == .ended ? 0.1 : 1e-4
+    let progress = progressOverride ?? (phase == .ended ? 0.1 : 1e-4)
     ev.setDoubleValueField(fieldSwipeProgress, value: (right ? -progress : progress) * postedSwipeSign)
     ev.setIntegerValueField(fieldSwipeMotion, value: kCGGestureMotionHorizontal)
     ev.setDoubleValueField(fieldSwipePositionX, value: 0.1)
@@ -439,22 +440,148 @@ var predictedDisplay: String?
 var predictionTime = Date.distantPast
 let predictionWindow = needsAugmentation ? 0.4 : 0.25
 
-func postSwitchGesture(right: Bool) {
-    // A began/changed/ended sequence must complete; a partial one leaves the Dock
-    // mid-gesture on a blank space. On the 27 path, build all three augmented
-    // events up front and post nothing if any fails to build, so we never emit a
-    // truncated sequence.
+// MARK: - Fork config (~/.config/noswoosh/config.json + env overrides)
+
+struct RawConfig: Codable {
+    var duration_ms: Double?
+    var curve: String?
+    var hotkey_modifiers: [String]?
+    var trackpad_mode: String?
+    var settle_ms: Double?
+    var max_progress: Double?
+}
+
+struct NoswooshConfig {
+    let configPath: String
+    let durationMs: Double
+    let curve: String
+    let hotkeyModifiers: [String]
+    let hotkeyCarbonMask: UInt32
+    let trackpadMode: String
+    let settleGraceSec: Double
+    let fullSwipeProgress: Double
+}
+
+func clampFinite(_ v: Double?, default def: Double, min lo: Double, max hi: Double) -> Double {
+    guard let v = v, v.isFinite else { return def }
+    return Swift.min(hi, Swift.max(lo, v))
+}
+
+func parseEnvDouble(_ key: String) -> Double? {
+    guard let raw = ProcessInfo.processInfo.environment[key],
+          let v = Double(raw), v.isFinite else { return nil }
+    return v
+}
+
+func resolveModifiers(_ raw: [String]?) -> ([String], UInt32) {
+    let tokens = (raw ?? ["ctrl"]).map { $0.lowercased() }
+    var mask: UInt32 = 0
+    var normalized: [String] = []
+    for tok in tokens {
+        switch tok {
+        case "ctrl", "control":
+            if (mask & UInt32(controlKey)) == 0 { mask |= UInt32(controlKey); normalized.append("ctrl") }
+        case "cmd", "command":
+            if (mask & UInt32(cmdKey)) == 0 { mask |= UInt32(cmdKey); normalized.append("cmd") }
+        case "opt", "option", "alt":
+            if (mask & UInt32(optionKey)) == 0 { mask |= UInt32(optionKey); normalized.append("opt") }
+        case "shift":
+            if (mask & UInt32(shiftKey)) == 0 { mask |= UInt32(shiftKey); normalized.append("shift") }
+        default:
+            break
+        }
+    }
+    if mask == 0 { return (["ctrl"], UInt32(controlKey)) }
+    return (normalized, mask)
+}
+
+let validCurves: Set<String> = ["spring", "snappy", "apple", "expo"]
+
+func loadConfig() -> NoswooshConfig {
+    let path = ProcessInfo.processInfo.environment["NOSWOOSH_CONFIG"]
+        ?? (NSHomeDirectory() + "/.config/noswoosh/config.json")
+    var fileCfg = RawConfig()
+    if let data = FileManager.default.contents(atPath: path) {
+        if let decoded = try? JSONDecoder().decode(RawConfig.self, from: data) {
+            fileCfg = decoded
+        } else {
+            FileHandle.standardError.write("noswoosh: warning: ignoring invalid JSON in \(path)\n".data(using: .utf8)!)
+        }
+    }
+    let durationMs = clampFinite(parseEnvDouble("NOSWOOSH_ANIM_MS") ?? fileCfg.duration_ms,
+                                 default: 180.0, min: 0.0, max: 1000.0)
+    let rawCurve = (ProcessInfo.processInfo.environment["NOSWOOSH_CURVE"] ?? fileCfg.curve ?? "spring").lowercased()
+    let curve = validCurves.contains(rawCurve) ? rawCurve : "spring"
+    let (mods, modMask) = resolveModifiers(fileCfg.hotkey_modifiers)
+    let rawTrackpad = (ProcessInfo.processInfo.environment["NOSWOOSH_TRACKPAD_MODE"] ?? fileCfg.trackpad_mode ?? "instant").lowercased()
+    let trackpadMode = (rawTrackpad == "native") ? "native" : "instant"
+    let settleMs = clampFinite(parseEnvDouble("NOSWOOSH_SETTLE_MS") ?? fileCfg.settle_ms,
+                               default: 16.0, min: 0.0, max: 200.0)
+    // Empirically calibrated via 120fps ScreenCaptureKit on macOS 27.3:
+    // progress 2.0 == 100% of one Space width (pixel-flush with 0px border; 1.995 leaves ~2px).
+    let maxProg = clampFinite(parseEnvDouble("NOSWOOSH_MAX_PROG") ?? fileCfg.max_progress,
+                              default: 2.0, min: 0.1, max: 2.0)
+    return NoswooshConfig(
+        configPath: path,
+        durationMs: durationMs,
+        curve: curve,
+        hotkeyModifiers: mods,
+        hotkeyCarbonMask: modMask,
+        trackpadMode: trackpadMode,
+        settleGraceSec: settleMs / 1000.0,
+        fullSwipeProgress: maxProg
+    )
+}
+
+let config = loadConfig()
+let animMs: Double = config.durationMs
+let animCurve: String = config.curve
+let fullSwipeProgress: Double = config.fullSwipeProgress
+let settleGraceSec: Double = config.settleGraceSec
+
+// Critically-damped spring normalized to [0, 1] over t in [0, 1].
+// Smooth zero-jerk takeoff, brisk mid-flight glide, asymptotic soft settle.
+func evalCurve(_ tRaw: Double) -> Double {
+    let t = max(0.0, min(1.0, tRaw))
+    switch animCurve {
+    case "snappy":
+        let w = 8.5, v0 = 2.5
+        let f = { (u: Double) -> Double in 1.0 - (1.0 + (w - v0) * u) * exp(-w * u) }
+        return f(t) / f(1.0)
+    case "expo":
+        let f = { (u: Double) -> Double in 1.0 - pow(2.0, -10.0 * u) }
+        return f(t) / f(1.0)
+    case "apple":
+        let w = 6.2
+        let f = { (u: Double) -> Double in 1.0 - (1.0 + w * u) * exp(-w * u) }
+        return f(t) / f(1.0)
+    default:
+        // "spring": snappy critically-damped spring (w=7.5)
+        let w = 7.5
+        let f = { (u: Double) -> Double in 1.0 - (1.0 + w * u) * exp(-w * u) }
+        return f(t) / f(1.0)
+    }
+}
+
+func buildAugmented(_ phase: GesturePhase, right: Bool, progress: Double? = nil) -> CGEvent? {
+    guard let dock = makeAugmentedDockEvent(phase, right: right, progressOverride: progress),
+          let aug = augment(dock) else { return nil }
+    // Tag it like the 26 path so our tap lets it back out. Must be set
+    // *after* augment(): the serialize/deserialize round-trip in there
+    // drops eventSourceUserData, which is why the 27 path used to rely on
+    // a counter instead — and why a running daemon then intercepted the
+    // CLI's events and moved the wrong way (#8).
+    aug.setIntegerValueField(.eventSourceUserData, value: noswooshEventTag)
+    return aug
+}
+
+// Atomic upstream burst: build all three augmented events up front and post
+// nothing if any fails to build, so we never emit a truncated sequence.
+func postInstantSwitchGesture(right: Bool) {
     if needsAugmentation {
         var events: [CGEvent] = []
         for phase in [GesturePhase.began, .changed, .ended] {
-            guard let dock = makeAugmentedDockEvent(phase, right: right),
-                  let aug = augment(dock) else { return }
-            // Tag it like the 26 path so our tap lets it back out. Must be set
-            // *after* augment(): the serialize/deserialize round-trip in there
-            // drops eventSourceUserData, which is why the 27 path used to rely on
-            // a counter instead — and why a running daemon then intercepted the
-            // CLI's events and moved the wrong way (#8).
-            aug.setIntegerValueField(.eventSourceUserData, value: noswooshEventTag)
+            guard let aug = buildAugmented(phase, right: right) else { return }
             events.append(aug)
         }
         events.forEach(postPair)
@@ -465,9 +592,286 @@ func postSwitchGesture(right: Bool) {
     }
 }
 
-func switchSpace(right: Bool) {
+// Settle-gated, coalescing vsync animator for macOS 27 keyboard switches.
+// Invariants:
+// 1. Every .began is matched by >=1 .changed and a flush .ended(progress: fullSwipeProgress)
+//    (pre-built before .began so terminal delivery cannot fail mid-gesture).
+// 2. Rapid presses never collide .ended and .began in the same turn; they coalesce into
+//    desiredIndex (so fast Right+Left cancels cleanly) and accelerate the active tail before
+//    waiting for Dock settle (activeSpaceDidChangeNotification + short grace, or fallback).
+// 3. predictionTime is stamped when .ended actually posts, not at .began.
+final class SpaceAnimator: NSObject {
+    enum State { case idle, animating, settling }
+
+    private(set) var state: State = .idle
+    private var link: CADisplayLink?
+    private var watchdogTimer: Timer?
+    private var settleTimer: Timer?
+
+    private var activeRight: Bool = true
+    private var prebuiltTerminal: CGEvent?
+    private var startTime: CFTimeInterval = 0
+    private var duration: CFTimeInterval = 0.18
+    private var lastT: Double = 0.0
+    private var lastProgress: Double = 1e-4
+    private var sentChanged: Bool = false
+
+    // Smooth tail acceleration when another step is queued mid-animation
+    private var accelerating: Bool = false
+    private var accelStartTime: CFTimeInterval = 0
+    private var accelStartProgress: Double = 0.0
+    private let accelDuration: CFTimeInterval = 0.032
+
+    // Coalesced destination tracking
+    private var activeDisplay: String?
+    private var spaceCount: Int = 0
+    private var inFlightTarget: Int = 0
+    private var desiredIndex: Int = 0
+    private var hasQueuedGoal: Bool = false
+
+    var isBusy: Bool { state != .idle }
+
+    func installSpaceChangeObserver() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.onSpaceChanged()
+        }
+    }
+
+    private func screenUnderCursor() -> NSScreen? {
+        let loc = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(loc) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
+    private func armWatchdog(after sec: TimeInterval) {
+        watchdogTimer?.invalidate()
+        let t = Timer(timeInterval: sec, repeats: false) { [weak self] _ in
+            self?.commitActiveFlush()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        watchdogTimer = t
+    }
+
+    private func scheduleSettleComplete(after sec: TimeInterval) {
+        settleTimer?.invalidate()
+        let t = Timer(timeInterval: sec, repeats: false) { [weak self] _ in
+            self?.completeSettle()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        settleTimer = t
+    }
+
+    func enqueue(right: Bool) {
+        guard let info = spaceInfo() else {
+            if state == .idle { postInstantSwitchGesture(right: right) }
+            return
+        }
+
+        if state != .idle, activeDisplay != info.display {
+            return
+        }
+
+        let delta = right ? 1 : -1
+
+        switch state {
+        case .idle:
+            var current = info.currentIndex
+            if let p = predictedIndex, predictedDisplay == info.display,
+               Date().timeIntervalSince(predictionTime) < predictionWindow {
+                current = p
+            }
+            let target = current + delta
+            guard target >= 0, target < info.ids.count else { return }
+            activeDisplay = info.display
+            spaceCount = info.ids.count
+            inFlightTarget = target
+            desiredIndex = target
+            hasQueuedGoal = false
+            startStep(right: right, durationSec: animMs / 1000.0)
+
+        case .animating:
+            let nextDesired = max(0, min(spaceCount - 1, desiredIndex + delta))
+            guard nextDesired != desiredIndex else { return }
+            desiredIndex = nextDesired
+            hasQueuedGoal = (desiredIndex != inFlightTarget)
+            if hasQueuedGoal && !accelerating {
+                accelerating = true
+                accelStartTime = CACurrentMediaTime()
+                accelStartProgress = lastProgress
+            }
+
+        case .settling:
+            let nextDesired = max(0, min(spaceCount - 1, desiredIndex + delta))
+            guard nextDesired != desiredIndex else { return }
+            desiredIndex = nextDesired
+            hasQueuedGoal = (desiredIndex != inFlightTarget)
+        }
+    }
+
+    func forceCompleteForExit() {
+        hasQueuedGoal = false
+        settleTimer?.invalidate()
+        settleTimer = nil
+        if state == .animating {
+            commitActiveFlush()
+        }
+        settleTimer?.invalidate()
+        settleTimer = nil
+        state = .idle
+    }
+
+    private func startStep(right: Bool, durationSec: Double) {
+        guard let screen = screenUnderCursor(),
+              let beganEv = buildAugmented(.began, right: right, progress: 1e-4),
+              let termEv = buildAugmented(.ended, right: right, progress: fullSwipeProgress) else {
+            postInstantSwitchGesture(right: right)
+            stampPrediction(index: inFlightTarget)
+            state = .idle
+            return
+        }
+
+        state = .animating
+        activeRight = right
+        prebuiltTerminal = termEv
+        duration = max(0.016, durationSec)
+        startTime = CACurrentMediaTime()
+        lastT = 0.0
+        lastProgress = 1e-4
+        sentChanged = false
+        accelerating = false
+
+        postPair(beganEv)
+
+        let dl = screen.displayLink(target: self, selector: #selector(tick(_:)))
+        dl.add(to: .main, forMode: .common)
+        link = dl
+        armWatchdog(after: duration + 0.10)
+    }
+
+    @objc private func tick(_ sender: CADisplayLink) {
+        guard state == .animating else { return }
+        let sampleTime = sender.targetTimestamp > 0 ? sender.targetTimestamp : CACurrentMediaTime()
+
+        if accelerating {
+            let at = max(0.0, (sampleTime - accelStartTime) / accelDuration)
+            if at >= 1.0 && sentChanged {
+                commitActiveFlush()
+                return
+            }
+            let eased = 1.0 - pow(1.0 - min(1.0, at), 2.0)
+            let prog = max(lastProgress, min(fullSwipeProgress, accelStartProgress + (fullSwipeProgress - accelStartProgress) * eased))
+            lastProgress = prog
+            if let ev = buildAugmented(.changed, right: activeRight, progress: prog) {
+                postPair(ev)
+                sentChanged = true
+            }
+            if at >= 1.0 {
+                commitActiveFlush()
+            }
+            return
+        }
+
+        let t = max(lastT, (sampleTime - startTime) / duration)
+        lastT = t
+        if t >= 1.0 {
+            if !sentChanged, let ev = buildAugmented(.changed, right: activeRight, progress: fullSwipeProgress) {
+                postPair(ev)
+                sentChanged = true
+            }
+            commitActiveFlush()
+            return
+        }
+        let prog = max(1e-4, min(fullSwipeProgress, evalCurve(t) * fullSwipeProgress))
+        lastProgress = prog
+        if let ev = buildAugmented(.changed, right: activeRight, progress: prog) {
+            postPair(ev)
+            sentChanged = true
+        }
+    }
+
+    private func commitActiveFlush() {
+        guard state == .animating else { return }
+        link?.invalidate()
+        link = nil
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+
+        if !sentChanged, let ch = buildAugmented(.changed, right: activeRight, progress: fullSwipeProgress) {
+            postPair(ch)
+            sentChanged = true
+        }
+        if let term = prebuiltTerminal ?? buildAugmented(.ended, right: activeRight, progress: fullSwipeProgress) {
+            postPair(term)
+        }
+        prebuiltTerminal = nil
+        stampPrediction(index: inFlightTarget)
+
+        state = .settling
+        scheduleSettleComplete(after: 0.08)
+    }
+
+    private func onSpaceChanged() {
+        guard state == .settling else { return }
+        scheduleSettleComplete(after: settleGraceSec)
+    }
+
+    private func completeSettle() {
+        guard state == .settling else { return }
+        settleTimer?.invalidate()
+        settleTimer = nil
+
+        guard hasQueuedGoal else {
+            state = .idle
+            return
+        }
+
+        var current = inFlightTarget
+        if let info = spaceInfo(), info.display == activeDisplay {
+            spaceCount = info.ids.count
+            if info.currentIndex == inFlightTarget || Date().timeIntervalSince(predictionTime) >= predictionWindow {
+                current = info.currentIndex
+            }
+            desiredIndex = max(0, min(spaceCount - 1, desiredIndex))
+        }
+
+        let remaining = desiredIndex - current
+        if remaining == 0 {
+            hasQueuedGoal = false
+            state = .idle
+            return
+        }
+
+        let nextRight = remaining > 0
+        let nextTarget = current + (nextRight ? 1 : -1)
+        inFlightTarget = nextTarget
+        hasQueuedGoal = (desiredIndex != inFlightTarget)
+        let stepMs = abs(remaining) > 1 ? min(animMs, 110.0) : animMs
+        startStep(right: nextRight, durationSec: stepMs / 1000.0)
+    }
+
+    private func stampPrediction(index: Int) {
+        predictedIndex = index
+        predictedDisplay = activeDisplay
+        predictionTime = Date()
+    }
+}
+
+let spaceAnimator = SpaceAnimator()
+
+func switchSpace(right: Bool, animated: Bool = true) {
+    if animated && needsAugmentation && animMs > 0 {
+        spaceAnimator.enqueue(right: right)
+        return
+    }
+    if spaceAnimator.isBusy {
+        spaceAnimator.forceCompleteForExit()
+    }
     guard let info = spaceInfo() else {
-        postSwitchGesture(right: right)
+        postInstantSwitchGesture(right: right)
         return
     }
     var current = info.currentIndex
@@ -482,7 +886,7 @@ func switchSpace(right: Bool) {
     // Clamp at first/last space to avoid the rubber-band bounce animation
     // (on macOS 27 this also spares the Dock a swipe it would only reject).
     guard target >= 0, target < info.ids.count else { return }
-    postSwitchGesture(right: right)
+    postInstantSwitchGesture(right: right)
     predictedIndex = target
     predictedDisplay = info.display
     predictionTime = Date()
@@ -613,8 +1017,44 @@ if args.count > 1 {
         exit(0)
     case "left", "right":
         switchSpace(right: args[1] == "right")
-        // brief grace so the gesture events flush before exit
+        if needsAugmentation && animMs > 0 && spaceAnimator.isBusy {
+            let deadline = Date(timeIntervalSinceNow: animMs / 1000.0 + 0.25)
+            while spaceAnimator.state == .animating && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+            }
+            spaceAnimator.forceCompleteForExit()
+        }
+        // brief grace so the terminal gesture events flush before exit
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        exit(0)
+    case "config":
+        if args.contains("--init") {
+            let url = URL(fileURLWithPath: config.configPath)
+            if FileManager.default.fileExists(atPath: config.configPath) {
+                print("Config already exists at \(config.configPath)")
+            } else {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let template = """
+                {
+                  "duration_ms": 180,
+                  "curve": "spring",
+                  "hotkey_modifiers": ["ctrl"],
+                  "trackpad_mode": "instant",
+                  "settle_ms": 16
+                }
+                """ + "\n"
+                try? template.write(to: url, atomically: true, encoding: .utf8)
+                print("Wrote default config to \(config.configPath)")
+            }
+        }
+        print("""
+        config path:      \(config.configPath)
+        duration_ms:      \(Int(config.durationMs)) (0 = instant)
+        curve:            \(config.curve) (spring | snappy | apple | expo)
+        hotkey_modifiers: \(config.hotkeyModifiers.joined(separator: "+")) + Left/Right
+        trackpad_mode:    \(config.trackpadMode) (instant | native)
+        settle_ms:        \(Int(config.settleGraceSec * 1000))
+        """)
         exit(0)
     case "setup":
         setCtrlArrowShortcuts(enabled: false)
@@ -643,7 +1083,7 @@ if args.count > 1 {
         print("noswoosh \(noswooshVersion)")
         exit(0)
     default:
-        FileHandle.standardError.write("usage: noswoosh [left | right | list | setup | teardown | version]\n".data(using: .utf8)!)
+        FileHandle.standardError.write("usage: noswoosh [left | right | list | config [--init] | setup | teardown | version]\n".data(using: .utf8)!)
         exit(1)
     }
 }
@@ -693,6 +1133,7 @@ let app = NSApplication.shared
 // .accessory, not .prohibited: no Dock icon and no Cmd-Tab entry either way, but
 // a prohibited app cannot become active, which the yank guard depends on.
 app.setActivationPolicy(.accessory)
+spaceAnimator.installSpaceChangeObserver()
 if yankGuardNeeded {
     installYankGuard()
 } else {
@@ -714,7 +1155,7 @@ InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
 for (id, keyCode) in [(UInt32(1), UInt32(kVK_LeftArrow)), (UInt32(2), UInt32(kVK_RightArrow))] {
     var ref: EventHotKeyRef?
     let hotKeyID = EventHotKeyID(signature: OSType(0x5350_5357), id: id) // 'SPSW'
-    let status = RegisterEventHotKey(keyCode, UInt32(controlKey), hotKeyID,
+    let status = RegisterEventHotKey(keyCode, config.hotkeyCarbonMask, hotKeyID,
                                      GetApplicationEventTarget(), 0, &ref)
     if status != noErr {
         log("could not register Ctrl+arrow hotkey (status \(status))")
@@ -759,14 +1200,14 @@ let swipeCallback: CGEventTapCallBack = { _, type, ev, _ in
         case GesturePhase.changed.rawValue:
             if swipeTracking && !swipeFired {
                 let p = ev.getDoubleValueField(fieldSwipeProgress)
-                if p != 0 { swipeFired = true; switchSpace(right: isRightSwipe(p)) }
+                if p != 0 { swipeFired = true; switchSpace(right: isRightSwipe(p), animated: false) }
             }
             return swipeTracking ? nil : pass
         case GesturePhase.ended.rawValue:
             let wasTracking = swipeTracking
             if swipeTracking && !swipeFired {
                 let v = ev.getDoubleValueField(fieldSwipeVelocityX)
-                if v != 0 { switchSpace(right: isRightSwipe(v)) }
+                if v != 0 { switchSpace(right: isRightSwipe(v), animated: false) }
             }
             resetSwipeState()
             // On macOS 27 let the real terminal event through (fields cleared) so
@@ -794,7 +1235,8 @@ let swipeCallback: CGEventTapCallBack = { _, type, ev, _ in
 
 // Tap the private DockControl (30) and companion gesture (29) event types.
 let swipeMask = (CGEventMask(1) << kCGSEventGesture) | (CGEventMask(1) << kCGSEventDockControl)
-if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+if config.trackpadMode == "instant",
+   let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                                options: .defaultTap, eventsOfInterest: swipeMask,
                                callback: swipeCallback, userInfo: nil) {
     swipeTap = tap
