@@ -5,6 +5,11 @@ Fork of [mmathys/noswoosh](https://github.com/mmathys/noswoosh) that adds a conf
 for rapid `Ctrl+←/→` repeats on macOS 27 — snappy like instant switching, with a short
 Apple-style slide and zero lockout.
 
+Scales dynamically to any number of Spaces `N >= 2` using macOS 27's verified Dock
+coordinate geometry (`stepSpan = N / (N - 1)`, every `.changed` strictly capped at
+`0.995 * stepSpan`, bounded `.ended` velocity `4.0 * stepSpan`). Respects macOS
+Reduce Motion (falls back to instant mode).
+
 ### Fork configuration (`~/.config/noswoosh/config.json`)
 
 ```sh
